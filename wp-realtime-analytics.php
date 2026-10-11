@@ -3,7 +3,7 @@
  * Plugin Name: Brink Multimedia Analytics
  * Plugin URI: https://www.brink-multimedia.nl
  * Description: Real-time, privacy-vriendelijke statistieken en marketing dashboard voor WordPress.
- * Version: 5.4.1
+ * Version: 5.5.0
  * Author: Brink Multimedia
  * Author URI: https://www.brink-multimedia.nl
  * Requires at least: 5.8
@@ -18,7 +18,7 @@ define('WPA_TABLE_DAILY', 'brink_analytics_daily_summary');
 define('WPA_TABLE_GOALS', 'brink_analytics_goals');
 define('WPA_TABLE_FUNNELS', 'brink_analytics_funnel_steps');
 define('WPA_DB_VERSION', '5.3.0');
-define('WPA_PLUGIN_VERSION', '5.4.1');
+define('WPA_PLUGIN_VERSION', '5.5.0');
 
 // ---------------------------------------------------------------------
 // GitHub Auto-Updater (lichtgewicht, geen externe library)
@@ -494,6 +494,14 @@ function wpa_rest_track_visit($request) {
 
     $url = isset($params['page_url']) ? esc_url_raw($params['page_url']) : '';
     $referrer = isset($params['referrer']) ? esc_url_raw($params['referrer']) : '';
+    // Geheime links (bv. advertentie verwijderen met een token) niet opslaan.
+    $gevoelig = apply_filters('wpa_sensitive_query_args', array('token', 'delete_ad', 'delete_experience', 'nonce', '_wpnonce', 'key', 'password', 'pwd'));
+    if ($url !== '') {
+        $url = remove_query_arg($gevoelig, $url);
+    }
+    if ($referrer !== '' && strpos($referrer, (string) wp_parse_url(home_url(), PHP_URL_HOST)) !== false) {
+        $referrer = remove_query_arg($gevoelig, $referrer);
+    }
     $event_name = isset($params['event_name']) ? sanitize_text_field($params['event_name']) : '';
     $event_value = isset($params['event_value']) ? sanitize_text_field($params['event_value']) : '';
     $time_on_page = isset($params['time_on_page']) ? min(absint($params['time_on_page']), 86400) : 0;
@@ -2340,13 +2348,82 @@ function wpa_gsc_get_valid_access_token() {
     return $data['access_token'];
 }
 
-function wpa_gsc_fetch_search_analytics($dimension, $days = 28) {
-    $cache_key = 'wpa_gsc_' . $dimension . '_' . $days;
+/**
+ * Standaard Search Console-property: de domein-property (sc-domain:voorbeeld.nl). Die telt
+ * alle varianten (http/https, met en zonder www) en is daarom de beste keuze.
+ */
+function wpa_gsc_default_site_url() {
+    $host = (string) wp_parse_url(home_url('/'), PHP_URL_HOST);
+    return 'sc-domain:' . preg_replace('/^www\./i', '', strtolower($host));
+}
+
+/**
+ * Site-URL opschonen. Ondersteunt zowel URL-voorvoegsel-property's (https://…/)
+ * als domein-property's (sc-domain:voorbeeld.nl); esc_url_raw() gooide die laatste weg.
+ */
+function wpa_gsc_sanitize_site_url($raw) {
+    $raw = trim((string) $raw);
+    if (preg_match('/^sc-domain:([a-z0-9.-]+)$/i', $raw, $m)) {
+        return 'sc-domain:' . strtolower($m[1]);
+    }
+    if (!preg_match('#^https?://#i', $raw)) {
+        return '';
+    }
+    $url = esc_url_raw($raw);
+    return $url !== '' ? trailingslashit($url) : '';
+}
+
+function wpa_gsc_site_url() {
+    $saved = get_option('wpa_gsc_site_url', '');
+    return $saved !== '' ? $saved : wpa_gsc_default_site_url();
+}
+
+/**
+ * Lijst met Search Console-property's waar het gekoppelde Google-account toegang toe heeft.
+ */
+function wpa_gsc_list_sites($force = false) {
+    $cached = get_transient('wpa_gsc_sites');
+    if (!$force && false !== $cached) return $cached;
+    $token = wpa_gsc_get_valid_access_token();
+    if (!$token) return false;
+    $response = wp_remote_get('https://www.googleapis.com/webmasters/v3/sites', array(
+        'timeout' => 10,
+        'headers' => array('Authorization' => 'Bearer ' . $token),
+    ));
+    if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) {
+        wpa_gsc_set_error(is_wp_error($response) ? $response->get_error_message() : wp_remote_retrieve_body($response));
+        return false;
+    }
+    $data = json_decode(wp_remote_retrieve_body($response), true);
+    $sites = array();
+    foreach (($data['siteEntry'] ?? array()) as $s) {
+        if (($s['permissionLevel'] ?? '') === 'siteUnverifiedUser') continue;
+        $sites[] = $s['siteUrl'];
+    }
+    sort($sites);
+    set_transient('wpa_gsc_sites', $sites, HOUR_IN_SECONDS);
+    return $sites;
+}
+
+/**
+ * Laatste foutmelding van Google bewaren, zodat het dashboard kan laten zien wát er misging.
+ */
+function wpa_gsc_set_error($body) {
+    $msg = $body;
+    $json = json_decode((string) $body, true);
+    if (is_array($json) && !empty($json['error']['message'])) {
+        $msg = $json['error']['message'];
+    }
+    set_transient('wpa_gsc_last_error', mb_substr(wp_strip_all_tags((string) $msg), 0, 300), DAY_IN_SECONDS);
+}
+
+function wpa_gsc_fetch_search_analytics($dimension, $days = 28, $limit = 50) {
+    $site_url = wpa_gsc_site_url();
+    $cache_key = 'wpa_gsc_' . md5($site_url . '|' . $dimension . '|' . $days . '|' . $limit);
     $cached = get_transient($cache_key);
     if (false !== $cached) return $cached;
 
     $token = wpa_gsc_get_valid_access_token();
-    $site_url = get_option('wpa_gsc_site_url', home_url('/'));
     if (!$token || empty($site_url)) return false;
 
     $endpoint = 'https://www.googleapis.com/webmasters/v3/sites/' . rawurlencode($site_url) . '/searchAnalytics/query';
@@ -2360,14 +2437,17 @@ function wpa_gsc_fetch_search_analytics($dimension, $days = 28) {
             'startDate' => date('Y-m-d', strtotime("-{$days} days")),
             'endDate' => date('Y-m-d', strtotime('-2 days')), // GSC-data heeft doorgaans 1-2 dagen vertraging
             'dimensions' => array($dimension),
-            'rowLimit' => 20,
+            'rowLimit' => (int) $limit,
         )),
     ));
 
     if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) {
-        wpa_debug_log('GSC data ophalen mislukt (' . $dimension . '): ' . (is_wp_error($response) ? $response->get_error_message() : wp_remote_retrieve_body($response)));
+        $fout = is_wp_error($response) ? $response->get_error_message() : wp_remote_retrieve_body($response);
+        wpa_debug_log('GSC data ophalen mislukt (' . $dimension . '): ' . $fout);
+        wpa_gsc_set_error($fout);
         return false;
     }
+    delete_transient('wpa_gsc_last_error');
 
     $data = json_decode(wp_remote_retrieve_body($response), true);
     $rows = $data['rows'] ?? array();
@@ -2377,34 +2457,56 @@ function wpa_gsc_fetch_search_analytics($dimension, $days = 28) {
 
 function wpa_render_tab_zoekwoorden($can_manage) {
     if ($can_manage && isset($_POST['wpa_save_gsc']) && wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['wpa_gsc_nonce'] ?? '')), 'wpa_save_gsc_action')) {
-        wpa_update_option_no_autoload('wpa_gsc_client_id', sanitize_text_field(wp_unslash($_POST['wpa_gsc_client_id'] ?? '')));
-        wpa_update_option_no_autoload('wpa_gsc_client_secret', sanitize_text_field(wp_unslash($_POST['wpa_gsc_client_secret'] ?? '')));
-        wpa_update_option_no_autoload('wpa_gsc_site_url', esc_url_raw(wp_unslash($_POST['wpa_gsc_site_url'] ?? home_url('/'))));
+        if (isset($_POST['wpa_gsc_client_id'])) {
+            wpa_update_option_no_autoload('wpa_gsc_client_id', sanitize_text_field(wp_unslash($_POST['wpa_gsc_client_id'])));
+        }
+        // Leeg geheim-veld = bestaand geheim houden (het wordt nooit meer getoond).
+        $secret = sanitize_text_field(wp_unslash($_POST['wpa_gsc_client_secret'] ?? ''));
+        if ($secret !== '') {
+            wpa_update_option_no_autoload('wpa_gsc_client_secret', $secret);
+        }
+        $site = wpa_gsc_sanitize_site_url(wp_unslash($_POST['wpa_gsc_site_url'] ?? ''));
+        wpa_update_option_no_autoload('wpa_gsc_site_url', $site !== '' ? $site : wpa_gsc_default_site_url());
+        delete_transient('wpa_gsc_last_error');
         echo '<div class="updated"><p>Search Console-instellingen opgeslagen.</p></div>';
     }
 
     $client_id = get_option('wpa_gsc_client_id', '');
     $client_secret = get_option('wpa_gsc_client_secret', '');
-    $site_url = get_option('wpa_gsc_site_url', home_url('/'));
+    $site_url = wpa_gsc_site_url();
     $is_connected = (bool) get_option('wpa_gsc_refresh_token', '');
     $redirect_uri = wpa_gsc_redirect_uri();
+    $sites = $is_connected ? wpa_gsc_list_sites(isset($_GET['wpa_gsc_refresh'])) : false;
     ?>
     <div class="wpa-panel" style="margin-bottom:20px;">
         <h2>Google Search Console koppelen</h2>
-        <p style="color:#666;">Toont zoekwoorden en pagina's uit Google Search Console naast je eigen bezoekersdata. Hiervoor is een eigen OAuth-app in de Google Cloud Console nodig (gratis, maar wel een eenmalige instap):</p>
+        <p style="color:#666;">Toont waarop mensen in Google zochten en welke pagina's ze daarna bezochten, naast je eigen bezoekersdata. Eenmalig instellen:</p>
         <ol style="margin-left:20px;list-style:decimal;">
-            <li>Maak een project aan in de <a href="https://console.cloud.google.com/" target="_blank" rel="noopener">Google Cloud Console</a> en schakel de "Search Console API" in.</li>
-            <li>Maak OAuth-clientgegevens aan (type: "Webtoepassing").</li>
-            <li>Voeg als geautoriseerde redirect-URI toe: <code><?php echo esc_html($redirect_uri); ?></code></li>
-            <li>Plak de Client ID en Client Secret hieronder.</li>
+            <li>Maak een project in de <a href="https://console.cloud.google.com/" target="_blank" rel="noopener">Google Cloud Console</a> en zet de <strong>"Google Search Console API"</strong> aan.</li>
+            <li>Stel het <strong>OAuth-toestemmingsscherm</strong> in (type "Extern") en zet de publicatiestatus op <strong>"In productie"</strong>; anders vervalt de koppeling na 7 dagen.</li>
+            <li>Maak <strong>OAuth-clientgegevens</strong> aan (type "Webapplicatie") met als geautoriseerde omleidings-URI:<br><code><?php echo esc_html($redirect_uri); ?></code></li>
+            <li>Plak de Client ID en het Client Secret hieronder en klik op Opslaan, daarna op "Verbinden".</li>
         </ol>
 
         <?php if ($can_manage): ?>
         <form method="POST">
             <?php wp_nonce_field('wpa_save_gsc_action', 'wpa_gsc_nonce'); ?>
             <p><label><strong>Client ID:</strong></label><br><input type="text" name="wpa_gsc_client_id" value="<?php echo esc_attr($client_id); ?>" style="width:100%;"></p>
-            <p><label><strong>Client Secret:</strong></label><br><input type="password" name="wpa_gsc_client_secret" value="<?php echo esc_attr($client_secret); ?>" style="width:100%;" autocomplete="new-password"></p>
-            <p><label><strong>Site-URL zoals geregistreerd in Search Console:</strong></label><br><input type="text" name="wpa_gsc_site_url" value="<?php echo esc_attr($site_url); ?>" style="width:100%;" placeholder="<?php echo esc_attr(home_url('/')); ?>"></p>
+            <p><label><strong>Client Secret:</strong></label><br><input type="password" name="wpa_gsc_client_secret" value="" style="width:100%;" autocomplete="new-password" placeholder="<?php echo $client_secret ? esc_attr__('•••••••• (ingesteld, leeg laten om te behouden)') : ''; ?>"></p>
+            <p><label><strong>Search Console-property:</strong></label><br>
+            <?php if (is_array($sites) && $sites): ?>
+                <select name="wpa_gsc_site_url" style="width:100%;">
+                    <?php foreach ($sites as $s): ?>
+                        <option value="<?php echo esc_attr($s); ?>" <?php selected($s, $site_url); ?>><?php echo esc_html(strpos($s, 'sc-domain:') === 0 ? $s . '  (domein – aanbevolen)' : $s); ?></option>
+                    <?php endforeach; ?>
+                </select>
+                <?php if (!in_array($site_url, $sites, true)): ?>
+                    <span style="color:#f44336;">De opgeslagen property (<?php echo esc_html($site_url); ?>) staat niet in de lijst van dit Google-account. Kies er een en sla op.</span>
+                <?php endif; ?>
+            <?php else: ?>
+                <input type="text" name="wpa_gsc_site_url" value="<?php echo esc_attr($site_url); ?>" style="width:100%;" placeholder="<?php echo esc_attr(wpa_gsc_default_site_url()); ?>">
+                <span style="color:#666;font-size:12px;">Domein-property: <code>sc-domain:<?php echo esc_html(substr(wpa_gsc_default_site_url(), 10)); ?></code> · URL-voorvoegsel: <code><?php echo esc_html(home_url('/')); ?></code></span>
+            <?php endif; ?></p>
             <button type="submit" name="wpa_save_gsc" class="button button-primary">Opslaan</button>
         </form>
         <?php endif; ?>
@@ -2412,8 +2514,9 @@ function wpa_render_tab_zoekwoorden($can_manage) {
         <?php if ($client_id && $client_secret): ?>
             <hr style="margin:20px 0;">
             <?php if ($is_connected): ?>
-                <p><span style="color:#4caf50;font-weight:600;">✔ Verbonden</span> met Search Console.</p>
+                <p><span style="color:#4caf50;font-weight:600;">✔ Verbonden</span> met Search Console · property <code><?php echo esc_html($site_url); ?></code></p>
                 <?php if ($can_manage): ?>
+                <a href="<?php echo esc_url(add_query_arg('wpa_gsc_refresh', 1, $redirect_uri)); ?>" class="button">Lijst met property's vernieuwen</a>
                 <a href="<?php echo esc_url(wp_nonce_url(add_query_arg('wpa_gsc_disconnect', 1, $redirect_uri), 'wpa_gsc_disconnect')); ?>" class="button">Loskoppelen</a>
                 <?php endif; ?>
             <?php elseif ($can_manage): ?>
@@ -2431,55 +2534,80 @@ function wpa_render_tab_zoekwoorden($can_manage) {
                 <a href="<?php echo esc_url($auth_url); ?>" class="button button-primary">Verbinden met Google Search Console</a>
             <?php endif; ?>
         <?php endif; ?>
+        <?php $fout = get_transient('wpa_gsc_last_error'); if ($fout): ?>
+            <p style="color:#f44336;margin-top:12px;"><strong>Melding van Google:</strong> <?php echo esc_html($fout); ?></p>
+        <?php endif; ?>
     </div>
 
     <?php if ($is_connected):
-        $queries = wpa_gsc_fetch_search_analytics('query', 28);
-        $pages = wpa_gsc_fetch_search_analytics('page', 28);
+        $queries = wpa_gsc_fetch_search_analytics('query', 28, 250);
+        $pages = wpa_gsc_fetch_search_analytics('page', 28, 50);
+        $tabel = function ($rows, $label, $max = 20) {
+            if ($rows === false) { echo '<p style="color:#f44336;">Kon geen data ophalen. Zie de melding hierboven.</p>'; return; }
+            if (empty($rows)) { echo '<p style="color:#666;">Nog geen data beschikbaar (een nieuwe property heeft 1–2 dagen nodig).</p>'; return; }
+            echo '<table class="widefat striped"><thead><tr><th>' . esc_html($label) . '</th><th>Klikken</th><th>Vertoningen</th><th>CTR' . wpa_tooltip('Percentage van de vertoningen in Google dat resulteerde in een klik.') . '</th><th>Positie' . wpa_tooltip('Gemiddelde positie in de zoekresultaten (1 = bovenaan).') . '</th></tr></thead><tbody>';
+            foreach (array_slice($rows, 0, $max) as $r) {
+                $sleutel = $r['keys'][0] ?? '';
+                if (strpos($sleutel, 'http') === 0) { $sleutel = (string) wp_parse_url($sleutel, PHP_URL_PATH); }
+                echo '<tr><td>' . esc_html($sleutel) . '</td><td>' . esc_html(number_format_i18n($r['clicks'] ?? 0)) . '</td><td>' . esc_html(number_format_i18n($r['impressions'] ?? 0)) . '</td><td>' . esc_html(round(($r['ctr'] ?? 0) * 100, 1)) . '%</td><td>' . esc_html(round($r['position'] ?? 0, 1)) . '</td></tr>';
+            }
+            echo '</tbody></table>';
+        };
+        // Kansen: vaak getoond, maar (nog) niet bovenaan of weinig aangeklikt.
+        $kansen = is_array($queries) ? array_values(array_filter($queries, function ($q) {
+            $pos = (float) ($q['position'] ?? 0);
+            return ($q['impressions'] ?? 0) >= 20 && ($pos >= 4 || (($q['ctr'] ?? 0) < 0.15 && $pos >= 1.5));
+        })) : $queries;
+        if (is_array($kansen)) {
+            usort($kansen, function ($a, $b) { return ($b['impressions'] ?? 0) <=> ($a['impressions'] ?? 0); });
+        }
     ?>
     <div class="wpa-grid-2">
         <div class="wpa-panel">
-            <h3>Top zoekwoorden (28 dagen, org. zoekresultaten)</h3>
-            <?php if ($queries === false): ?>
-                <p style="color:#f44336;">Kon geen data ophalen. Controleer of de Site-URL exact overeenkomt met Search Console en of de API is ingeschakeld.</p>
-            <?php elseif (empty($queries)): ?>
-                <p style="color:#666;">Nog geen data beschikbaar.</p>
-            <?php else: ?>
-                <table class="widefat"><thead><tr><th>Zoekwoord</th><th>Klikken</th><th>Vertoningen</th><th>CTR<?php echo wpa_tooltip('Click-through rate: percentage van de vertoningen in Google dat resulteerde in een klik.'); ?></th><th>Positie<?php echo wpa_tooltip('Gemiddelde positie in de zoekresultaten (1 = bovenaan).'); ?></th></tr></thead><tbody>
-                <?php foreach ($queries as $q): ?>
-                    <tr>
-                        <td><?php echo esc_html($q['keys'][0] ?? ''); ?></td>
-                        <td><?php echo esc_html($q['clicks'] ?? 0); ?></td>
-                        <td><?php echo esc_html($q['impressions'] ?? 0); ?></td>
-                        <td><?php echo esc_html(round(($q['ctr'] ?? 0) * 100, 1)); ?>%</td>
-                        <td><?php echo esc_html(round($q['position'] ?? 0, 1)); ?></td>
-                    </tr>
-                <?php endforeach; ?>
-                </tbody></table>
-            <?php endif; ?>
+            <h3>Top zoekwoorden (28 dagen)</h3>
+            <?php $tabel($queries, 'Zoekwoord'); ?>
         </div>
         <div class="wpa-panel">
-            <h3>Top pagina's in zoekresultaten (28 dagen)</h3>
-            <?php if ($pages === false): ?>
-                <p style="color:#f44336;">Kon geen data ophalen.</p>
-            <?php elseif (empty($pages)): ?>
-                <p style="color:#666;">Nog geen data beschikbaar.</p>
-            <?php else: ?>
-                <table class="widefat"><thead><tr><th>Pagina</th><th>Klikken</th><th>Vertoningen</th><th>CTR<?php echo wpa_tooltip('Click-through rate: percentage van de vertoningen in Google dat resulteerde in een klik.'); ?></th><th>Positie<?php echo wpa_tooltip('Gemiddelde positie in de zoekresultaten (1 = bovenaan).'); ?></th></tr></thead><tbody>
-                <?php foreach ($pages as $p): ?>
-                    <tr>
-                        <td><?php echo esc_html($p['keys'][0] ?? ''); ?></td>
-                        <td><?php echo esc_html($p['clicks'] ?? 0); ?></td>
-                        <td><?php echo esc_html($p['impressions'] ?? 0); ?></td>
-                        <td><?php echo esc_html(round(($p['ctr'] ?? 0) * 100, 1)); ?>%</td>
-                        <td><?php echo esc_html(round($p['position'] ?? 0, 1)); ?></td>
-                    </tr>
-                <?php endforeach; ?>
-                </tbody></table>
-            <?php endif; ?>
+            <h3>Kansen<?php echo wpa_tooltip('Zoekwoorden die vaak getoond worden maar niet bovenaan staan (positie 4+) of weinig aangeklikt worden. Een betere titel, omschrijving of tekst levert hier het snelst extra bezoekers op.'); ?></h3>
+            <?php $tabel($kansen, 'Zoekwoord'); ?>
         </div>
     </div>
-    <p style="font-size:12px;color:#888;margin-top:10px;">Gegevens worden 6 uur gecachet en hebben, zoals gebruikelijk bij Search Console, doorgaans 1-2 dagen vertraging.</p>
+    <div class="wpa-panel" style="margin-top:20px;">
+        <h3>Pagina's: Google versus jouw eigen bezoekers (28 dagen)<?php echo wpa_tooltip('Klikken uit Google (Search Console) naast wat je eigen statistieken voor dezelfde pagina meten. Eigen statistieken tellen alle bezoekers, ook zonder cookietoestemming.'); ?></h3>
+        <?php
+        if ($pages === false || empty($pages)) {
+            $tabel($pages, 'Pagina');
+        } else {
+            global $wpdb;
+            $table = $wpdb->prefix . WPA_TABLE_STATS;
+            $eigen = array();
+            $rij = $wpdb->get_results("
+                SELECT page_url,
+                       COUNT(*) AS weergaven,
+                       SUM(CASE WHEN is_entrance = 1 AND referrer LIKE '%google.%' THEN 1 ELSE 0 END) AS via_google
+                FROM $table
+                WHERE event_type = 'pageview' AND visit_time >= DATE_SUB(NOW(), INTERVAL 28 DAY)
+                GROUP BY page_url
+                ORDER BY weergaven DESC
+                LIMIT 3000
+            ");
+            foreach ((array) $rij as $r) {
+                $pad = untrailingslashit((string) wp_parse_url($r->page_url, PHP_URL_PATH)) ?: '/';
+                if (!isset($eigen[$pad])) { $eigen[$pad] = array(0, 0); }
+                $eigen[$pad][0] += (int) $r->weergaven;
+                $eigen[$pad][1] += (int) $r->via_google;
+            }
+            echo '<table class="widefat striped"><thead><tr><th>Pagina</th><th>Klikken in Google</th><th>Vertoningen</th><th>Positie</th><th>Binnengekomen via Google (eigen)</th><th>Weergaven totaal (eigen)</th></tr></thead><tbody>';
+            foreach (array_slice($pages, 0, 25) as $p) {
+                $pad = untrailingslashit((string) wp_parse_url($p['keys'][0] ?? '', PHP_URL_PATH)) ?: '/';
+                $e = $eigen[$pad] ?? array(0, 0);
+                echo '<tr><td>' . esc_html($pad) . '</td><td>' . esc_html(number_format_i18n($p['clicks'] ?? 0)) . '</td><td>' . esc_html(number_format_i18n($p['impressions'] ?? 0)) . '</td><td>' . esc_html(round($p['position'] ?? 0, 1)) . '</td><td>' . esc_html(number_format_i18n($e[1])) . '</td><td>' . esc_html(number_format_i18n($e[0])) . '</td></tr>';
+            }
+            echo '</tbody></table>';
+        }
+        ?>
+    </div>
+    <p style="font-size:12px;color:#888;margin-top:10px;">Search Console-gegevens worden 6 uur bewaard en hebben, zoals gebruikelijk, 1–2 dagen vertraging.</p>
     <?php endif; ?>
     <?php
 }
