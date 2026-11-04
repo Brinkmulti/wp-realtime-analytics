@@ -3,7 +3,7 @@
  * Plugin Name: Brink Multimedia Analytics
  * Plugin URI: https://www.brink-multimedia.nl
  * Description: Real-time, privacy-vriendelijke statistieken en marketing dashboard voor WordPress.
- * Version: 5.5.0
+ * Version: 5.5.1
  * Author: Brink Multimedia
  * Author URI: https://www.brink-multimedia.nl
  * Requires at least: 5.8
@@ -18,7 +18,7 @@ define('WPA_TABLE_DAILY', 'brink_analytics_daily_summary');
 define('WPA_TABLE_GOALS', 'brink_analytics_goals');
 define('WPA_TABLE_FUNNELS', 'brink_analytics_funnel_steps');
 define('WPA_DB_VERSION', '5.3.0');
-define('WPA_PLUGIN_VERSION', '5.5.0');
+define('WPA_PLUGIN_VERSION', '5.5.1');
 
 // ---------------------------------------------------------------------
 // GitHub Auto-Updater (lichtgewicht, geen externe library)
@@ -1198,16 +1198,39 @@ function wpa_render_dashboard() {
         if (!isset($_POST['wpa_settings_nonce']) || !wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['wpa_settings_nonce'])), 'wpa_save_settings_action')) {
             wp_die(esc_html__('Beveiligingscontrole mislukt. Ververs de pagina en probeer het opnieuw.', 'brink-analytics'));
         }
-        wpa_update_option_no_autoload('wpa_report_email', sanitize_email(wp_unslash($_POST['wpa_report_email'])));
+        // De tabbladen "Instellingen" en "Privacy & toegang" posten elk alleen
+        // hun eigen velden. Zonder deze scheiding wiste opslaan in het ene
+        // tabblad de keuzes van het andere (afwezige vinkjes = uit). Een
+        // formulier zonder sectie (oude, gecachte pagina) slaat beide op.
+        $section = isset($_POST['wpa_settings_section']) ? sanitize_key(wp_unslash($_POST['wpa_settings_section'])) : '';
+        $save_general = $section !== 'privacy';
+        $save_privacy = $section !== 'algemeen';
+
+        if ($save_general) {
+        wpa_update_option_no_autoload('wpa_report_email', sanitize_email(wp_unslash($_POST['wpa_report_email'] ?? '')));
         update_option('wpa_webhook_url', esc_url_raw(wp_unslash($_POST['wpa_webhook_url'] ?? '')));
         wpa_update_option_no_autoload('wpa_email_frequency', in_array($_POST['wpa_email_frequency'] ?? '', array('daily','weekly','monthly','never'), true) ? sanitize_key($_POST['wpa_email_frequency']) : 'monthly');
-        update_option('wpa_anonymize_ip', isset($_POST['wpa_anonymize_ip']));
         wpa_update_option_no_autoload('wpa_retention_days_raw', max(30, absint($_POST['wpa_retention_days_raw'] ?? 90)));
         wpa_update_option_no_autoload('wpa_retention_days_summary', max(0, absint($_POST['wpa_retention_days_summary'] ?? 730)));
         update_option('wpa_enable_heatmap', isset($_POST['wpa_enable_heatmap']));
         update_option('wpa_enable_form_tracking', isset($_POST['wpa_enable_form_tracking']));
         update_option('wpa_enable_video_tracking', isset($_POST['wpa_enable_video_tracking']));
         update_option('wpa_enable_web_vitals', isset($_POST['wpa_enable_web_vitals']));
+
+        // Feature #16: ROI-kosten per UTM-campagne
+        $costs = array();
+        if (!empty($_POST['wpa_campaign_name']) && is_array($_POST['wpa_campaign_name'])) {
+            foreach ($_POST['wpa_campaign_name'] as $i => $cname) {
+                $cname = sanitize_text_field(wp_unslash($cname));
+                $cost = isset($_POST['wpa_campaign_cost'][$i]) ? floatval($_POST['wpa_campaign_cost'][$i]) : 0;
+                if ($cname !== '') $costs[$cname] = $cost;
+            }
+        }
+        wpa_update_option_no_autoload('wpa_campaign_costs', $costs);
+        }
+
+        if ($save_privacy) {
+        update_option('wpa_anonymize_ip', isset($_POST['wpa_anonymize_ip']));
 
         $valid_roles = array_keys(wp_roles()->roles);
         $posted_exclude_roles = isset($_POST['wpa_exclude_roles']) && is_array($_POST['wpa_exclude_roles']) ? array_map('sanitize_key', wp_unslash($_POST['wpa_exclude_roles'])) : array();
@@ -1228,17 +1251,7 @@ function wpa_render_dashboard() {
             else { $role_obj->remove_cap('view_brink_analytics'); }
         }
         wpa_update_option_no_autoload('wpa_dashboard_roles', $posted_dashboard_roles);
-
-        // Feature #16: ROI-kosten per UTM-campagne
-        $costs = array();
-        if (!empty($_POST['wpa_campaign_name']) && is_array($_POST['wpa_campaign_name'])) {
-            foreach ($_POST['wpa_campaign_name'] as $i => $cname) {
-                $cname = sanitize_text_field(wp_unslash($cname));
-                $cost = isset($_POST['wpa_campaign_cost'][$i]) ? floatval($_POST['wpa_campaign_cost'][$i]) : 0;
-                if ($cname !== '') $costs[$cname] = $cost;
-            }
         }
-        wpa_update_option_no_autoload('wpa_campaign_costs', $costs);
 
         echo '<div class="updated"><p>Instellingen opgeslagen.</p></div>';
     }
@@ -2019,6 +2032,7 @@ function wpa_render_tab_privacy($can_manage) {
         <h2>Privacy &amp; toegang</h2>
         <form method="POST">
             <?php wp_nonce_field('wpa_save_settings_action', 'wpa_settings_nonce'); ?>
+            <input type="hidden" name="wpa_settings_section" value="privacy">
 
             <h3>Cookievrij by design</h3>
             <p style="color:#666;">Deze plugin plaatst geen cookies en gebruikt geen localStorage — bezoekers worden herkend via een eenmalige, wekelijks roterende hash (IP + user-agent + geheime sleutel), niet via een cookie.</p>
@@ -2075,6 +2089,7 @@ function wpa_render_tab_instellingen($can_manage) {
         <h2>Marketeer- &amp; systeeminstellingen</h2>
         <form method="POST">
             <?php wp_nonce_field('wpa_save_settings_action', 'wpa_settings_nonce'); ?>
+            <input type="hidden" name="wpa_settings_section" value="algemeen">
 
             <p><label><strong>Rapportage-e-mailadres:</strong></label><br>
             <input type="email" name="wpa_report_email" value="<?php echo esc_attr($report_email); ?>" style="width:100%;" <?php disabled(!$can_manage); ?>></p>
