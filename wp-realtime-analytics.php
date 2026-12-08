@@ -3,7 +3,7 @@
  * Plugin Name: Brink Multimedia Analytics
  * Plugin URI: https://www.brink-multimedia.nl
  * Description: Real-time, privacy-vriendelijke statistieken en marketing dashboard voor WordPress.
- * Version: 5.5.1
+ * Version: 5.7.0
  * Author: Brink Multimedia
  * Author URI: https://www.brink-multimedia.nl
  * Requires at least: 5.8
@@ -17,8 +17,11 @@ define('WPA_TABLE_STATS', 'brink_analytics_stats');
 define('WPA_TABLE_DAILY', 'brink_analytics_daily_summary');
 define('WPA_TABLE_GOALS', 'brink_analytics_goals');
 define('WPA_TABLE_FUNNELS', 'brink_analytics_funnel_steps');
-define('WPA_DB_VERSION', '5.3.0');
-define('WPA_PLUGIN_VERSION', '5.5.1');
+define('WPA_DB_VERSION', '5.7.0');
+define('WPA_PLUGIN_VERSION', '5.7.0');
+
+require_once __DIR__ . '/includes/dagtotalen.php';
+require_once __DIR__ . '/includes/slanker.php';
 
 // ---------------------------------------------------------------------
 // GitHub Auto-Updater (lichtgewicht, geen externe library)
@@ -188,19 +191,19 @@ function wpa_create_tables() {
     $sql_stats = "CREATE TABLE $table_stats (
         id bigint(20) NOT NULL AUTO_INCREMENT,
         visit_time datetime DEFAULT '0000-00-00 00:00:00' NOT NULL,
-        visitor_hash varchar(64) NOT NULL,
+        visitor_hash varchar(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
         page_url varchar(255) NOT NULL,
         referrer varchar(255) DEFAULT '' NOT NULL,
-        device varchar(20) DEFAULT 'desktop' NOT NULL,
-        os varchar(50) DEFAULT '' NOT NULL,
-        browser varchar(50) DEFAULT '' NOT NULL,
+        device varchar(20) CHARACTER SET ascii COLLATE ascii_general_ci DEFAULT 'desktop' NOT NULL,
+        os varchar(50) CHARACTER SET ascii COLLATE ascii_general_ci DEFAULT '' NOT NULL,
+        browser varchar(50) CHARACTER SET ascii COLLATE ascii_general_ci DEFAULT '' NOT NULL,
         utm_campaign varchar(100) DEFAULT '' NOT NULL,
         utm_source varchar(100) DEFAULT '' NOT NULL,
         utm_medium varchar(100) DEFAULT '' NOT NULL,
-        event_type varchar(20) DEFAULT 'pageview' NOT NULL,
+        event_type varchar(20) CHARACTER SET ascii COLLATE ascii_general_ci DEFAULT 'pageview' NOT NULL,
         event_name varchar(255) DEFAULT '' NOT NULL,
         event_value varchar(255) DEFAULT '' NOT NULL,
-        country varchar(50) DEFAULT '' NOT NULL,
+        country varchar(50) CHARACTER SET ascii COLLATE ascii_general_ci DEFAULT '' NOT NULL,
         time_on_page int(11) DEFAULT 0 NOT NULL,
         scroll_depth int(11) DEFAULT 0 NOT NULL,
         is_entrance tinyint(1) DEFAULT 0 NOT NULL,
@@ -208,7 +211,6 @@ function wpa_create_tables() {
         funnel_step_id bigint(20) DEFAULT NULL,
         PRIMARY KEY  (id),
         KEY visit_time (visit_time),
-        KEY visitor_hash (visitor_hash),
         KEY event_type_time (event_type, visit_time),
         KEY page_url_event (page_url(191), event_type),
         KEY visitor_event_time (visitor_hash, event_type, visit_time),
@@ -252,16 +254,25 @@ function wpa_create_tables() {
     dbDelta($sql_daily);
     dbDelta($sql_goals);
     dbDelta($sql_funnels);
+    wpa_dag_tabellen_maken();
 }
 
 register_activation_hook(__FILE__, 'wpa_activate_plugin');
 function wpa_activate_plugin() {
+    global $wpdb;
+    $ruw = $wpdb->prefix . WPA_TABLE_STATS;
+    $nieuwe_installatie = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $ruw)) !== $ruw;
     wpa_create_tables();
     wpa_get_hash_secret();
     update_option('wpa_db_version', WPA_DB_VERSION);
+    // v5.7.0: nieuwe sites bewaren ruwe hits 45 dagen; bestaande sites houden hun eigen instelling
+    if ($nieuwe_installatie) {
+        add_option('wpa_retention_days_raw', 45, '', 'no');
+        update_option('wpa_slanker_klaar', 1, false);
+    }
 
     if (!wp_next_scheduled('wpa_daily_cleanup_event')) {
-        wp_schedule_event(time(), 'daily', 'wpa_daily_cleanup_event');
+        wp_schedule_event(wpa_nachtelijk_tijdstip('03:30'), 'daily', 'wpa_daily_cleanup_event');
     }
     if (!wp_next_scheduled('wpa_weekly_email_event')) {
         wp_schedule_event(time(), 'daily', 'wpa_weekly_email_event');
@@ -283,6 +294,8 @@ function wpa_deactivate_plugin() {
     wp_clear_scheduled_hook('wpa_weekly_email_event');
     wp_clear_scheduled_hook('wpa_daily_cleanup_event');
     wp_clear_scheduled_hook('wpa_anomaly_check_event');
+    wp_clear_scheduled_hook('wpa_dag_inhaal_event');
+    wp_clear_scheduled_hook('wpa_slanker_event');
 }
 
 register_uninstall_hook(__FILE__, 'wpa_uninstall_plugin');
@@ -297,8 +310,25 @@ function wpa_uninstall_plugin() {
 
 add_action('plugins_loaded', 'wpa_maybe_upgrade_db');
 function wpa_maybe_upgrade_db() {
-    if (get_option('wpa_db_version') !== WPA_DB_VERSION) {
+    $vorige_db = (string) get_option('wpa_db_version');
+    if ($vorige_db !== WPA_DB_VERSION) {
         wpa_create_tables();
+
+        // v5.6.0: dagtotalen invoeren en alle nog aanwezige ruwe data terugrekenen
+        if (version_compare($vorige_db, '5.6.0', '<')) {
+            wpa_dag_migratie();
+        }
+        // v5.7.0: opschoning 's nachts laten lopen en de ruwe tabel eenmalig slanker maken
+        if (version_compare($vorige_db, '5.7.0', '<')) {
+            wp_clear_scheduled_hook('wpa_daily_cleanup_event');
+            if (!get_option('wpa_slanker_klaar') && !wp_next_scheduled('wpa_slanker_event')) {
+                wp_schedule_single_event(wpa_nachtelijk_tijdstip('04:00'), 'wpa_slanker_event');
+            }
+        }
+        // Zonder geplande opschoning wordt er ook niets samengevat
+        if (!wp_next_scheduled('wpa_daily_cleanup_event')) {
+            wp_schedule_event(wpa_nachtelijk_tijdstip('03:30'), 'daily', 'wpa_daily_cleanup_event');
+        }
         wpa_retag_goal_funnel_matches();
         wpa_force_admin_options_no_autoload();
 
@@ -397,7 +427,20 @@ add_action('rest_api_init', function () {
 function wpa_rest_get_stats($request) {
     global $wpdb;
     $table = $wpdb->prefix . WPA_TABLE_STATS;
-    $days = min(absint($request->get_param('days') ?: 7), 365);
+    $days = min(absint($request->get_param('days') ?: 7), 3650);
+
+    // v5.6.0: verder terug dan de ruwe data reikt? Dan uit de dagtotalen.
+    $van = wpa_dag_plus(wpa_dag_vandaag(), -$days);
+    if (!wpa_dag_ruw_dekt($van)) {
+        wpa_dag_vandaag_verversen();
+        $t = wpa_dag_totalen($van, wpa_dag_vandaag());
+        return new WP_REST_Response(array(
+            'period_days' => $days,
+            'total_views' => (int) $t->weergaven,
+            'unique_visitors' => (int) $t->bezoekers,
+            'source' => 'daily_totals',
+        ), 200);
+    }
 
     $views = (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM $table WHERE visit_time >= DATE_SUB(NOW(), INTERVAL %d DAY) AND event_type='pageview'", $days));
     $visitors = (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(DISTINCT visitor_hash) FROM $table WHERE visit_time >= DATE_SUB(NOW(), INTERVAL %d DAY) AND event_type='pageview'", $days));
@@ -520,7 +563,8 @@ function wpa_rest_track_visit($request) {
     }
 
     $ip = wpa_anonymize_ip($ip);
-    $country = isset($_SERVER['HTTP_CF_IPCOUNTRY']) ? sanitize_text_field($_SERVER['HTTP_CF_IPCOUNTRY']) : 'Unknown';
+    $country = isset($_SERVER['HTTP_CF_IPCOUNTRY']) ? substr(preg_replace('/[^A-Za-z0-9 _-]/', '', $_SERVER['HTTP_CF_IPCOUNTRY']), 0, 50) : '';
+    if ($country === '') $country = 'Unknown'; // v5.7.0: kolom is ASCII
 
     $secret = wpa_get_hash_secret();
     $rotating_period = date('W-Y');
@@ -534,7 +578,8 @@ function wpa_rest_track_visit($request) {
     set_transient($rl_key, $rl_count + 1, MINUTE_IN_SECONDS);
 
     if ($event_type === 'ping') {
-        $wpdb->query($wpdb->prepare("UPDATE $table SET visit_time = %s WHERE visitor_hash = %s ORDER BY id DESC LIMIT 1", current_time('mysql'), $hash));
+        // Alleen een hit van vandaag verschuiven: hits van gisteren zijn al samengevat in de dagtotalen
+        $wpdb->query($wpdb->prepare("UPDATE $table SET visit_time = %s WHERE visitor_hash = %s AND visit_time >= %s ORDER BY id DESC LIMIT 1", current_time('mysql'), $hash, current_time('Y-m-d') . ' 00:00:00'));
         return new WP_REST_Response(array('success' => true), 200);
     }
 
@@ -1016,35 +1061,48 @@ function wpa_run_daily_cleanup() {
     $retention_days = (int) get_option('wpa_retention_days_raw', 90);
     if ($retention_days < 30) $retention_days = 30;
 
-    $rows_to_aggregate = $wpdb->get_results($wpdb->prepare(
-        "SELECT DATE(visit_time) as d, page_url, COUNT(*) as views, COUNT(DISTINCT visitor_hash) as uniques
-         FROM $table
-         WHERE visit_time < DATE_SUB(CURDATE(), INTERVAL %d DAY) AND event_type = 'pageview'
-         GROUP BY DATE(visit_time), page_url",
-        $retention_days
-    ));
-
-    foreach ($rows_to_aggregate as $row) {
-        $wpdb->query($wpdb->prepare(
-            "INSERT INTO $table_daily (summary_date, page_url, total_views, unique_visitors)
-             VALUES (%s, %s, %d, %d)
-             ON DUPLICATE KEY UPDATE total_views = total_views + VALUES(total_views), unique_visitors = VALUES(unique_visitors)",
-            $row->d, $row->page_url, $row->views, $row->uniques
-        ));
+    // v5.6.0: eerst afgeronde dagen samenvatten in de dagtotalen (vervangt de oude daily_summary)
+    if (wpa_dag_inhalen()) {
+        wpa_dag_inhalen_plannen(); // achterstand: verder in porties
     }
 
-    $wpdb->query($wpdb->prepare(
-        "DELETE FROM $table WHERE visit_time < DATE_SUB(CURDATE(), INTERVAL %d DAY)",
-        $retention_days
-    ));
+    // Ruwe hits alleen wissen voor dagen die al samengevat zijn
+    $grens = wpa_dag_plus(wpa_dag_vandaag(), -$retention_days);
+    $klaar = get_option('wpa_dag_klaar_tot', '');
+    $samengevat_tot = $klaar ? wpa_dag_plus($klaar, 1) : '';
+    if ($samengevat_tot === '') {
+        $grens = ''; // nog niets samengevat: niets wissen
+    } elseif ($samengevat_tot < $grens) {
+        $grens = $samengevat_tot;
+    }
+    if ($grens !== '') {
+        // In stukken, zodat de tabel niet lang op slot gaat
+        do {
+            $gewist = $wpdb->query($wpdb->prepare(
+                "DELETE FROM $table WHERE visit_time < %s LIMIT 5000",
+                $grens . ' 00:00:00'
+            ));
+        } while ($gewist === 5000);
+    }
 
-    // Geaggregeerde samenvatting mag desgewenst langer bewaard blijven
-    $summary_retention = (int) get_option('wpa_retention_days_summary', 730);
+    // v5.7.0: wekelijks de tabel herbouwen zodat gewiste rijen ook schijfruimte vrijgeven
+    if (get_option('wpa_slanker_klaar')) {
+        wpa_optimaliseer_wekelijks();
+    }
+
+    // Dagtotalen mogen desgewenst begrensd worden (0 = onbeperkt)
+    $summary_retention = (int) get_option('wpa_retention_days_summary', 0);
     if ($summary_retention > 0) {
         $wpdb->query($wpdb->prepare(
             "DELETE FROM $table_daily WHERE summary_date < DATE_SUB(CURDATE(), INTERVAL %d DAY)",
             $summary_retention
         ));
+        foreach (array(WPA_TABLE_DAG_SITE, WPA_TABLE_DAG_DIM) as $dt) {
+            $wpdb->query($wpdb->prepare(
+                "DELETE FROM {$wpdb->prefix}$dt WHERE dag < DATE_SUB(CURDATE(), INTERVAL %d DAY)",
+                $summary_retention
+            ));
+        }
     }
 
     delete_transient('wpa_kanalen_cache');
@@ -1166,7 +1224,7 @@ function wpa_handle_settings_export() {
             'wpa_dashboard_roles' => get_option('wpa_dashboard_roles', array()),
             'wpa_anonymize_ip' => get_option('wpa_anonymize_ip', true),
             'wpa_retention_days_raw' => get_option('wpa_retention_days_raw', 90),
-            'wpa_retention_days_summary' => get_option('wpa_retention_days_summary', 730),
+            'wpa_retention_days_summary' => get_option('wpa_retention_days_summary', 0),
             'wpa_email_frequency' => get_option('wpa_email_frequency', 'monthly'),
             'wpa_webhook_url' => get_option('wpa_webhook_url', ''),
             'wpa_enable_heatmap' => get_option('wpa_enable_heatmap', false),
@@ -1211,7 +1269,7 @@ function wpa_render_dashboard() {
         update_option('wpa_webhook_url', esc_url_raw(wp_unslash($_POST['wpa_webhook_url'] ?? '')));
         wpa_update_option_no_autoload('wpa_email_frequency', in_array($_POST['wpa_email_frequency'] ?? '', array('daily','weekly','monthly','never'), true) ? sanitize_key($_POST['wpa_email_frequency']) : 'monthly');
         wpa_update_option_no_autoload('wpa_retention_days_raw', max(30, absint($_POST['wpa_retention_days_raw'] ?? 90)));
-        wpa_update_option_no_autoload('wpa_retention_days_summary', max(0, absint($_POST['wpa_retention_days_summary'] ?? 730)));
+        wpa_update_option_no_autoload('wpa_retention_days_summary', max(0, absint($_POST['wpa_retention_days_summary'] ?? 0)));
         update_option('wpa_enable_heatmap', isset($_POST['wpa_enable_heatmap']));
         update_option('wpa_enable_form_tracking', isset($_POST['wpa_enable_form_tracking']));
         update_option('wpa_enable_video_tracking', isset($_POST['wpa_enable_video_tracking']));
@@ -1350,6 +1408,29 @@ function wpa_render_tab_overzicht($wpdb, $table) {
     $range = isset($_GET['range']) ? sanitize_text_field($_GET['range']) : '7';
     $c_start = isset($_GET['c_start']) ? sanitize_text_field($_GET['c_start']) : '';
     $c_end = isset($_GET['c_end']) ? sanitize_text_field($_GET['c_end']) : '';
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $c_start)) $c_start = '';
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $c_end)) $c_end = '';
+    if ($range === 'custom' && (!$c_start || !$c_end)) $range = '7';
+
+    // v5.6.0: periodegrenzen als datums, om te bepalen of de ruwe data de periode nog dekt
+    $vandaag = wpa_dag_vandaag();
+    $p_van = null; $p_tot = null; $pp_van = null; $pp_tot = null;
+    if ($range === 'custom') {
+        $p_van = $c_start; $p_tot = $c_end;
+        $span = (strtotime($p_tot) - strtotime($p_van)) / DAY_IN_SECONDS + 1;
+        $pp_van = wpa_dag_plus($p_van, -$span); $pp_tot = wpa_dag_plus($p_van, -1);
+    } elseif ($range === 'all') {
+        $p_van = wpa_dag_eerste_dag(); $p_tot = $vandaag;
+    } elseif ($range === 'today') {
+        $p_van = $p_tot = $vandaag; $pp_van = $pp_tot = wpa_dag_plus($vandaag, -1);
+    } elseif ($range === 'yesterday') {
+        $p_van = $p_tot = wpa_dag_plus($vandaag, -1); $pp_van = $pp_tot = wpa_dag_plus($vandaag, -2);
+    } else {
+        $n = (int) $range > 0 ? (int) $range : 7;
+        $p_van = wpa_dag_plus($vandaag, -$n); $p_tot = $vandaag;
+        $pp_van = wpa_dag_plus($vandaag, -2 * $n); $pp_tot = wpa_dag_plus($vandaag, -$n - 1);
+    }
+    $uit_dagtotalen = $range === 'all' || !wpa_dag_ruw_dekt($p_van) || ($pp_van && !wpa_dag_ruw_dekt($pp_van));
 
     if ($range === 'custom' && $c_start && $c_end) {
         $where = $wpdb->prepare('visit_time BETWEEN %s AND %s', $c_start . ' 00:00:00', $c_end . ' 23:59:59');
@@ -1387,6 +1468,12 @@ function wpa_render_tab_overzicht($wpdb, $table) {
         $live_time_limit
     ));
 
+    $chart_label = 'Unieke bezoekers';
+    $oude_dagen = 0;
+    if ($uit_dagtotalen) {
+        // Lange periode: uit de dagtotalen (bezoekers = som van de unieke bezoekers per dag)
+        extract(wpa_dag_overzicht($p_van, $p_tot, $range === 'all' ? null : $pp_van, $pp_tot), EXTR_OVERWRITE);
+    } else {
     $total_views = (int) $wpdb->get_var("SELECT COUNT(*) FROM $table WHERE $where AND event_type='pageview'");
     $unique_visitors = (int) $wpdb->get_var("SELECT COUNT(DISTINCT visitor_hash) FROM $table WHERE $where AND event_type='pageview'");
     $prev_views = (int) $wpdb->get_var("SELECT COUNT(*) FROM $table WHERE $prev_where AND event_type='pageview'");
@@ -1429,6 +1516,7 @@ function wpa_render_tab_overzicht($wpdb, $table) {
         $goal_totals[$goal->name] = (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(DISTINCT visitor_hash) FROM $table WHERE $where AND goal_id = %d", $goal->id));
         $prev_goal_totals[$goal->name] = (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(DISTINCT visitor_hash) FROM $table WHERE $prev_where AND goal_id = %d", $goal->id));
     }
+    } // einde ruwe-data-tak
     ?>
     <div style="display:flex;gap:10px;align-items:center;margin-bottom:20px;flex-wrap:wrap;">
         <form method="GET" style="display:flex;gap:8px;align-items:center;">
@@ -1439,6 +1527,9 @@ function wpa_render_tab_overzicht($wpdb, $table) {
                 <option value="7" <?php selected($range, '7'); ?>>Laatste 7 dagen</option>
                 <option value="30" <?php selected($range, '30'); ?>>Laatste 30 dagen</option>
                 <option value="90" <?php selected($range, '90'); ?>>Laatste 90 dagen</option>
+                <option value="180" <?php selected($range, '180'); ?>>Laatste 6 maanden</option>
+                <option value="365" <?php selected($range, '365'); ?>>Laatste 12 maanden</option>
+                <option value="730" <?php selected($range, '730'); ?>>Laatste 2 jaar</option>
                 <option value="all" <?php selected($range, 'all'); ?>>Alles</option>
                 <option value="custom" <?php selected($range, 'custom'); ?>>Aangepast</option>
             </select>
@@ -1446,6 +1537,9 @@ function wpa_render_tab_overzicht($wpdb, $table) {
             <input type="date" name="c_end" value="<?php echo isset($c_end) ? esc_attr($c_end) : ''; ?>">
             <button class="button">Filter</button>
         </form>
+        <?php if ($uit_dagtotalen): ?>
+            <span style="font-size:12px;color:#666;">Bron: dagtotalen. Unieke bezoekers = som van de unieke bezoekers per dag.<?php echo $oude_dagen ? ' ' . esc_html($oude_dagen) . ' oudere dagen bevatten alleen weergaven.' : ''; ?></span>
+        <?php endif; ?>
     </div>
 
     <div class="wpa-grid-4" style="margin-bottom:20px;">
@@ -1619,7 +1713,7 @@ function wpa_render_tab_overzicht($wpdb, $table) {
 
     $inline_js = "
         const ctx = document.getElementById('wpaChart').getContext('2d');
-        new Chart(ctx, { type: 'line', data: { labels: " . wp_json_encode($chart_labels) . ", datasets: [{ label: 'Unieke bezoekers', data: " . wp_json_encode($chart_data) . ", borderColor: '#cca900', backgroundColor: 'rgba(204,169,0,0.1)', borderWidth: 3, fill: true, tension: 0.4 }] }, options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true, ticks: { precision: 0 } } } } });
+        new Chart(ctx, { type: 'line', data: { labels: " . wp_json_encode($chart_labels) . ", datasets: [{ label: " . wp_json_encode($chart_label) . ", data: " . wp_json_encode($chart_data) . ", borderColor: '#cca900', backgroundColor: 'rgba(204,169,0,0.1)', borderWidth: 3, fill: true, tension: 0.4 }] }, options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true, ticks: { precision: 0 } } } } });
         const ctxHour = document.getElementById('wpaHourChart').getContext('2d');
         new Chart(ctxHour, { type: 'bar', data: { labels: " . wp_json_encode($hour_labels) . ", datasets: [{ label: 'Gemiddeld per uur', data: " . wp_json_encode($hour_data) . ", backgroundColor: 'rgba(54,162,235,0.5)', borderRadius: 4 }] }, options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } } });
         const ctxDevice = document.getElementById('wpaDeviceChart').getContext('2d');
@@ -2078,7 +2172,7 @@ function wpa_render_tab_instellingen($can_manage) {
     $webhook_url = get_option('wpa_webhook_url', '');
     $email_frequency = get_option('wpa_email_frequency', 'monthly');
     $retention_raw = get_option('wpa_retention_days_raw', 90);
-    $retention_summary = get_option('wpa_retention_days_summary', 730);
+    $retention_summary = get_option('wpa_retention_days_summary', 0);
     $enable_heatmap = get_option('wpa_enable_heatmap', false);
     $enable_form_tracking = get_option('wpa_enable_form_tracking', false);
     $enable_video_tracking = get_option('wpa_enable_video_tracking', false);
@@ -2106,7 +2200,8 @@ function wpa_render_tab_instellingen($can_manage) {
             <input type="url" name="wpa_webhook_url" value="<?php echo esc_attr($webhook_url); ?>" placeholder="https://hooks.zapier.com/..." style="width:100%;" <?php disabled(!$can_manage); ?>></p>
 
             <p><label><strong>Bewaartermijn ruwe data (dagen, min. 30):</strong></label><br>
-            <input type="number" name="wpa_retention_days_raw" value="<?php echo esc_attr($retention_raw); ?>" min="30" <?php disabled(!$can_manage); ?>></p>
+            <input type="number" name="wpa_retention_days_raw" value="<?php echo esc_attr($retention_raw); ?>" min="30" <?php disabled(!$can_manage); ?>>
+            <br><span style="font-size:12px;color:#666;">Elke afgeronde dag wordt eerst samengevat in dagtotalen (weergaven, bezoekers, pagina's, bronnen, apparaten, landen, events, doelen). Die blijven bewaard, dus een kortere termijn kost geen geschiedenis.</span></p>
 
             <p><label><strong>Bewaartermijn samenvattingen (dagen, 0 = onbeperkt):</strong></label><br>
             <input type="number" name="wpa_retention_days_summary" value="<?php echo esc_attr($retention_summary); ?>" min="0" <?php disabled(!$can_manage); ?>></p>
@@ -2218,6 +2313,8 @@ function wpa_render_tab_systeem($wpdb, $table) {
             <div><p style="font-size:12px;color:#888;margin:0;">Plugin-versie</p><p style="font-weight:600;"><?php echo esc_html(WPA_PLUGIN_VERSION); ?></p></div>
         </div>
     </div>
+
+    <?php wpa_dag_render_controle(); ?>
 
     <div class="wpa-panel" style="margin-bottom:20px;">
         <h2>Voor developers</h2>
